@@ -9,15 +9,15 @@ const base = import.meta.env.BASE_URL;
 // Example scripts are served from public/examples/ and shown verbatim on this page
 const example = (name: string) =>
   fs.readFileSync(path.join(process.cwd(), 'public/examples', name), 'utf8').trimEnd();
-const normalJob = example('normal_one_gpu.sbatch');
-const bulkJob   = example('bulk_two_gpu.sbatch');
+const defaultJob    = example('preemptable_one_gpu.sbatch');
+const checkpointJob = example('preemptable_two_gpu_checkpoint.sbatch');
 
 const toc = [
   { label: 'Writing a Job',         id: 'job' },
   { label: 'Choosing a Queue',      id: 'queues' },
   { label: 'GPU Jobs',              id: 'gpu' },
+  { label: 'Preemptable Jobs',      id: 'preemptable' },
   { label: 'Interactive Jobs',      id: 'interactive' },
-  { label: 'Long Jobs on bulk',     id: 'bulk' },
   { label: 'Job Arrays',            id: 'arrays' },
   { label: 'Submission Rules',      id: 'rules' },
   { label: 'Monitoring Your Jobs',  id: 'monitoring' },
@@ -27,55 +27,61 @@ const toc = [
 // Decision flow: first matching row wins
 const flow = [
   { icon: '🧪', q: 'Testing, debugging, or a short interactive session?', p: 'debug' },
-  { icon: '🖥️', q: 'No GPU needed (preprocessing, analysis, Conda)?',   p: 'cpu' },
-  { icon: '🐢', q: 'Long, not urgent, or over 47G per GPU, and able to resume from a checkpoint?', p: 'bulk' },
-  { icon: '🚀', q: 'Everything else: standard training and evaluation runs', p: 'normal' },
+  { icon: '🖥️', q: 'No GPU needed (preprocessing, analysis, Conda)?', p: 'cpu_only' },
+  { icon: '🔁', q: 'Can resume from a checkpoint, or is cheap to rerun? (most jobs)', p: 'preemptable' },
+  { icon: '🔒', q: 'Must not be interrupted, and fits in 24 h and 3 GPUs?', p: 'not_preemptable' },
 ];
 
-// Queue cards. prio = scheduling tier (4 = considered first)
+// Queue cards, same limits for every user. prio = scheduling tier (4 = considered first)
 const queues = [
-  { name: 'debug',  icon: '🧪', prio: 4, time: '2 h PhD · 1 h MSc/Ext',  gpus: '1',                      place: 'Any GPU that fits, except arrakis',     preempt: false },
-  { name: 'normal', icon: '🚀', prio: 3, time: '24 h',                   gpus: 'PhD 3 · MSc 1 · Ext 3',  place: 'Smallest that fits, except arrakis',    preempt: false },
-  { name: 'cpu',    icon: '🖥️', prio: 2, time: '5 d PhD · 24 h MSc/Ext', gpus: 'none',                   place: '–',                                     preempt: false },
-  { name: 'bulk',   icon: '🐢', prio: 1, time: '5 days',                 gpus: 'MSc/Ext 8 · PhD no cap', place: 'Smallest that fits, may borrow larger', preempt: true  },
+  { name: 'debug',           icon: '🧪', prio: 4, time: '1 h',    gpus: '1',         jobs: '1 running, 4 in total', place: 'Smallest that fits, may borrow larger', preempt: false },
+  { name: 'not_preemptable', icon: '🔒', prio: 3, time: '24 h',   gpus: '3',         jobs: '3 running',             place: 'Only the smallest that fits',          preempt: false },
+  { name: 'cpu_only',        icon: '🖥️', prio: 2, time: '5 days', gpus: 'none',      jobs: 'no cap',                place: '–',                                    preempt: false },
+  { name: 'preemptable',     icon: '🔁', prio: 1, time: '5 days', gpus: 'no cap',    jobs: 'no cap',                place: 'Smallest that fits, may borrow larger', preempt: true, isDefault: true },
 ];
 
 // Declared VRAM per GPU → GPU model chosen automatically
 const vramTiers = [
-  { vram: 'up to 22G', gpu: 'NVIDIA L4',                  name: 'l4',               node: 'caladan',   max: 8 },
-  { vram: '23G – 24G', gpu: 'Quadro RTX 6000',            name: 'quadro_rtx_6000',  node: 'magrathea', max: 8 },
-  { vram: '25G – 47G', gpu: 'NVIDIA RTX A6000',           name: 'nvidia_rtx_a6000', node: 'akira',     max: 6 },
-  { vram: '48G – 95G', gpu: 'NVIDIA RTX PRO 6000',        name: 'rtx_pro_6000',     node: 'arrakis',   max: 6, bulkOnly: true },
+  { vram: 'up to 22G', gpu: 'NVIDIA L4',           name: 'l4',               node: 'caladan',   max: 8 },
+  { vram: '23G – 24G', gpu: 'Quadro RTX 6000',     name: 'quadro_rtx_6000',  node: 'magrathea', max: 8 },
+  { vram: '25G – 47G', gpu: 'NVIDIA RTX A6000',    name: 'nvidia_rtx_a6000', node: 'akira',     max: 6 },
+  { vram: '48G – 95G', gpu: 'NVIDIA RTX PRO 6000', name: 'rtx_pro_6000',     node: 'arrakis',   max: 6 },
 ];
 
-// Fair-share cost per GPU-hour (generic + type billing weight), normal vs debug/bulk
+// Fair-share cost per GPU-hour (generic + model billing weight)
 const gpuCost = [
-  { gpu: 'L4',              normal: 25, low: 20 },
-  { gpu: 'Quadro RTX 6000', normal: 25, low: 20 },
-  { gpu: 'RTX A6000',       normal: 35, low: 28 },
-  { gpu: 'RTX PRO 6000',    normal: null, low: 48 },  // bulk only
+  { gpu: 'L4',              high: 25, low: 20 },
+  { gpu: 'Quadro RTX 6000', high: 25, low: 20 },
+  { gpu: 'RTX A6000',       high: 35, low: 28 },
+  { gpu: 'RTX PRO 6000',    high: 60, low: 48 },
 ];
 
 // Submission rules: allowed vs rejected
 const rules = [
+  { ok: '<code>--partition</code>: <code>preemptable</code> (default), <code>not_preemptable</code>, <code>debug</code>, <code>cpu_only</code>',
+    no: 'Any other partition; setting <code>--qos</code>' },
+  { ok: 'Requests within the <a href="#queues">queue limits</a>',
+    no: 'Requests that could never start, e.g. 4 GPUs on <code>not_preemptable</code> or 2 h on <code>debug</code>' },
   { ok: '<code>--gres=gpu:N</code>, <code>--gres=gpu:MODEL:N</code>, or <code>--gpus-per-node</code>',
     no: '<code>--gpus</code>, <code>--gpus-per-task</code>, <code>--gpus-per-socket</code>, mixed GPU lists' },
   { ok: '<code>--comment=vram=…</code> on every GPU job, and nothing else in the comment',
-    no: 'GPU jobs without a VRAM declaration; decimal values such as <code>1.5G</code>' },
-  { ok: 'One node',
+    no: 'GPU jobs without a VRAM declaration; decimal values such as <code>1.5G</code>; more than 95G' },
+  { ok: 'One node; <code>--nodelist</code> with one of <code>caladan</code>, <code>magrathea</code>, <code>akira</code>, <code>arrakis</code>',
     no: 'Multi-node and heterogeneous jobs, also for CPU-only work' },
   { ok: '<code>--ntasks</code> + <code>--cpus-per-task</code>, or <code>--cpus-per-gpu</code>',
     no: 'Task-per-socket, -core, -board, or -GPU layouts' },
   { ok: 'One of <code>--mem</code>, <code>--mem-per-cpu</code> (at most 4000M), <code>--mem-per-gpu</code>',
     no: '<code>--mem=0</code> on GPU jobs; several memory options together' },
-  { ok: 'A specific GPU model through <code>--gres</code>',
-    no: '<code>--constraint</code> on GPU jobs; <code>--prefer</code>' },
-  { ok: 'More than 47G per GPU, or <code>rtx_pro_6000</code>, on <code>bulk</code>',
-    no: 'The same on <code>debug</code> or <code>normal</code>' },
   { ok: 'Up to 16 CPUs and 48G of RAM per GPU',
     no: 'More CPUs or RAM per GPU' },
+  { ok: 'A specific GPU model through <code>--gres</code>',
+    no: '<code>--constraint</code> on GPU jobs; <code>--prefer</code>' },
   { ok: 'The CPUs, RAM, and GPUs you need',
     no: '<code>--exclusive</code> (all variants), <code>--core-spec</code>, <code>--thread-spec</code>' },
+  { ok: '<code>salloc</code> / <code>srun --pty</code> on <code>debug</code> and <code>cpu_only</code>',
+    no: 'Interactive jobs on <code>preemptable</code> or <code>not_preemptable</code>' },
+  { ok: '<code>--requeue</code> (forced on <code>preemptable</code>)',
+    no: '<code>--no-requeue</code> on <code>preemptable</code>' },
 ];
 ---
 
@@ -86,6 +92,7 @@ const rules = [
   <p>
     Every workload on polimi-cluster runs as a <strong>Slurm job</strong>: you declare the resources
     you need, Slurm queues the request and starts the job on a compute node when they are free.
+    The same rules and limits apply to every user, whether PhD, MSc, or external.
   </p>
 
   <!-- ── Job ──────────────────────────────────────────────────────────────── -->
@@ -101,11 +108,11 @@ const rules = [
       <tr><th>You declare</th><th>Option</th><th>Note</th></tr>
     </thead>
     <tbody>
-      <tr><td><strong>Queue</strong> (partition)</td><td class="whitespace-nowrap"><code>--partition=normal</code></td><td><code>normal</code> if omitted. See <a href="#queues">Choosing a Queue</a></td></tr>
-      <tr><td><strong>Max runtime</strong></td><td class="whitespace-nowrap"><code>--time=04:00:00</code></td><td>The job is stopped when it runs out. Shorter jobs fit into free gaps (backfilling) and start sooner</td></tr>
+      <tr><td><strong>Queue</strong> (partition)</td><td class="whitespace-nowrap"><code>--partition=preemptable</code></td><td><code>preemptable</code> if omitted. See <a href="#queues">Choosing a Queue</a></td></tr>
+      <tr><td><strong>Max runtime</strong></td><td class="whitespace-nowrap"><code>--time=12:00:00</code></td><td>The job is stopped when it runs out. Shorter jobs fit into free gaps (backfilling) and start sooner</td></tr>
       <tr><td><strong>Nodes</strong></td><td class="whitespace-nowrap"><code>--nodes=1</code></td><td>Every job runs on a single node</td></tr>
       <tr><td><strong>CPUs</strong></td><td class="whitespace-nowrap"><code>--ntasks=1 --cpus-per-task=4</code></td><td></td></tr>
-      <tr><td><strong>RAM</strong></td><td class="whitespace-nowrap"><code>--mem=8G</code></td><td>Host memory. Start from e.g. 16G per GPU and increase it only if needed. Exceed it and the job is killed</td></tr>
+      <tr><td><strong>RAM</strong></td><td class="whitespace-nowrap"><code>--mem=16G</code></td><td>Host memory. Start from e.g. 16G per GPU and increase it only if needed. Exceed it and the job is killed</td></tr>
       <tr><td><strong>GPUs</strong></td><td class="whitespace-nowrap"><code>--gres=gpu:1</code></td><td rowspan="2">See <a href="#gpu">GPU Jobs</a></td></tr>
       <tr><td><strong>VRAM per GPU</strong></td><td class="whitespace-nowrap"><code>--comment=vram=10G</code></td></tr>
     </tbody>
@@ -116,13 +123,18 @@ const rules = [
     <a href={`${base}docs/environments#activate`}>Software &amp; Conda</a>) and replace the program.
   </p>
 
-  <CodeBlock lang="bash" filename="normal_one_gpu.sbatch" code={normalJob} />
+  <CodeBlock lang="bash" filename="preemptable_one_gpu.sbatch" code={defaultJob} />
 
   <p>
-    Download <a href={`${base}examples/normal_one_gpu.sbatch`} download>normal_one_gpu.sbatch</a>,
-    or <a href={`${base}examples/cpu.sbatch`} download>cpu.sbatch</a> for CPU-only work (no
-    <code>--gres</code>, no VRAM declaration). Submit with <code>sbatch normal_one_gpu.sbatch</code>.
+    Submit with <code>sbatch preemptable_one_gpu.sbatch</code>. More templates:
   </p>
+
+  <ul>
+    <li><a href={`${base}examples/preemptable_one_gpu.sbatch`} download>preemptable_one_gpu.sbatch</a>: the one above, for most jobs.</li>
+    <li><a href={`${base}examples/preemptable_two_gpu_checkpoint.sbatch`} download>preemptable_two_gpu_checkpoint.sbatch</a>: a long run that resumes from checkpoints (<a href="#preemptable">Preemptable Jobs</a>).</li>
+    <li><a href={`${base}examples/not_preemptable_one_gpu.sbatch`} download>not_preemptable_one_gpu.sbatch</a>: a job that must not be interrupted, at most 24 h.</li>
+    <li><a href={`${base}examples/cpu_only.sbatch`} download>cpu_only.sbatch</a>: CPU-only work (no <code>--gres</code>, no VRAM declaration).</li>
+  </ul>
 
   <!-- ── Queues ────────────────────────────────────────────────────────────── -->
   <h2 id="queues">Choosing a Queue</h2>
@@ -135,7 +147,7 @@ const rules = [
         <span class="text-xl w-7 text-center flex-shrink-0" aria-hidden="true">{f.icon}</span>
         <span class="flex-1 text-sm text-gray-700">{f.q}</span>
         <span class="text-gray-300 flex-shrink-0" aria-hidden="true">→</span>
-        <code class="flex-shrink-0 w-16 text-center text-sm font-mono font-bold rounded px-2 py-1 bg-accent-800 text-white">{f.p}</code>
+        <code class="flex-shrink-0 sm:w-36 text-center text-sm font-mono font-bold rounded px-2 py-1 bg-accent-800 text-white">{f.p}</code>
       </div>
     ))}
   </div>
@@ -146,6 +158,7 @@ const rules = [
         <div class="flex items-center gap-2 px-4 py-2.5 bg-accent-50 border-b border-gray-200">
           <span class="text-lg" aria-hidden="true">{q.icon}</span>
           <code class="font-mono font-bold text-accent-800">{q.name}</code>
+          {q.isDefault && <span class="ml-auto text-xs font-semibold text-accent-800">default</span>}
         </div>
         <div class="grid grid-cols-[auto,1fr] gap-x-4 gap-y-1.5 px-4 py-3 text-sm text-gray-700">
           <span class="text-gray-400">Priority</span>
@@ -156,19 +169,21 @@ const rules = [
           </span>
           <span class="text-gray-400">Max time</span><span>{q.time}</span>
           <span class="text-gray-400">GPUs at once</span><span>{q.gpus}</span>
+          <span class="text-gray-400">Jobs at once</span><span>{q.jobs}</span>
           <span class="text-gray-400">GPU placement</span><span>{q.place}</span>
-          <span class="text-gray-400">Preemptible</span>
-          <span>{q.preempt ? <a href="#bulk" class="font-semibold text-yellow-700">⚠ yes, checkpoint!</a> : 'no'}</span>
+          <span class="text-gray-400">Preemptable</span>
+          <span>{q.preempt ? <a href="#preemptable" class="font-semibold text-yellow-700">⚠ after 3 h, checkpoint!</a> : 'no'}</span>
         </div>
       </div>
     ))}
   </div>
 
-  <p>
-    <strong>Use <code>debug</code> for tests:</strong> it is considered first, can use any free GPU
-    that fits, and costs less fair-share than <code>normal</code>. A quick start is still not guaranteed:
-    running <code>normal</code> or <code>debug</code> jobs, or busy CPUs and RAM on the node, can delay it.
-  </p>
+  <ul>
+    <li>Limits are per user and per queue, and each array task counts as one job. Requests that could never fit them are rejected at submission.</li>
+    <li><strong><code>preemptable</code> is the right queue for most work:</strong> no caps, it can borrow larger GPUs, and it costs the least fair-share. The price is that it can be interrupted after 3 hours (<a href="#preemptable">Preemptable Jobs</a>).</li>
+    <li><strong><code>debug</code> for tests:</strong> it is considered first and can use any free GPU that fits. A quick start is still not guaranteed: if the GPUs are held by preemptable jobs in their first 3 hours, it waits.</li>
+    <li><strong><code>not_preemptable</code> may be temporarily closed</strong> by the admins to favour throughput. Submissions then fail with <code>The not_preemptable queue is temporarily closed</code>: use <code>preemptable</code>. Jobs already queued still run.</li>
+  </ul>
 
   <h3>Priority and fair-share</h3>
 
@@ -186,18 +201,21 @@ const rules = [
   </div>
 
   <p>
-    Queues are considered in order <code>debug</code> ▸ <code>normal</code> ▸ <code>cpu</code> ▸ <code>bulk</code>. Within a queue, a score ranks jobs by account type, fair-share, and waiting time.
-    Allocated CPUs and GPUs count as usage even when idle. Recorded usage halves every 7 days.
+    Queues are considered in the order <code>debug</code> ▸ <code>not_preemptable</code> ▸
+    <code>cpu_only</code> ▸ <code>preemptable</code>. Within a queue, jobs are ranked by fair-share
+    and waiting time. Fair-share is per user: everyone has the same share. Allocated CPUs and GPUs
+    count as usage even when idle, and you pay for the GPU you actually get, also when borrowing a
+    larger one. Recorded usage halves every 7 days.
   </p>
 
   <div class="not-prose my-5 text-sm">
     <div class="font-semibold text-gray-900">Fair-share cost of one GPU-hour</div>
     <div class="flex items-center gap-4 mt-1 mb-3">
       <span class="flex items-center gap-1.5 text-xs text-gray-500">
-        <span class="inline-block w-3 h-2.5 rounded-sm bg-accent-800"></span>normal
+        <span class="inline-block w-3 h-2.5 rounded-sm bg-accent-800"></span>not_preemptable
       </span>
       <span class="flex items-center gap-1.5 text-xs text-gray-500">
-        <span class="inline-block w-3 h-2.5 rounded-sm bg-accent-400"></span>debug / bulk
+        <span class="inline-block w-3 h-2.5 rounded-sm bg-accent-400"></span>preemptable / debug
       </span>
     </div>
     <div class="space-y-2.5">
@@ -205,7 +223,7 @@ const rules = [
         <div class="grid grid-cols-[7.5rem,1fr] sm:grid-cols-[10rem,1fr] items-center gap-3">
           <span class="text-gray-700">{g.gpu}</span>
           <div class="space-y-1">
-            {[['bg-accent-800', g.normal], ['bg-accent-400', g.low]].filter(([, v]) => v != null).map(([color, value]) => (
+            {[['bg-accent-800', g.high], ['bg-accent-400', g.low]].map(([color, value]) => (
               <div class="flex items-center gap-2">
                 <span class:list={['h-2.5 rounded-sm', color]} style={`width: ${(Number(value) / 60) * 80}%`}></span>
                 <span class="text-xs tabular-nums text-gray-500">{value}</span>
@@ -215,11 +233,11 @@ const rules = [
         </div>
       ))}
     </div>
-    <div class="text-xs text-gray-500 mt-3">For comparison, 16 CPUs cost about 5 per hour.</div>
+    <div class="text-xs text-gray-500 mt-3">For comparison, 16 CPUs cost about 5 per hour. RAM is free.</div>
   </div>
 
   <p>
-    Formulas, weights, and per-account limits: <a href={`${base}docs/scheduling`}>Scheduling Policy</a>.
+    Formulas, weights, and a worked example: <a href={`${base}docs/scheduling`}>Scheduling Policy</a>.
   </p>
 
   <!-- ── GPU ──────────────────────────────────────────────────────────────── -->
@@ -243,31 +261,32 @@ const rules = [
         <code class="w-24 flex-shrink-0 font-mono font-bold text-accent-800">{t.vram}</code>
         <span class="text-gray-300" aria-hidden="true">→</span>
         <span class="flex-1 min-w-[10rem] font-semibold text-gray-900">{t.gpu}</span>
-        <span class="text-xs text-gray-500">{t.node}{t.bulkOnly && ' · bulk only'} · up to {t.max} per job</span>
+        <span class="text-xs text-gray-500">{t.node} · up to {t.max} per job</span>
       </div>
     ))}
   </div>
 
   <p>
-    Near a boundary, declare the value in <code>M</code>
-    (<a href={`${base}docs/scheduling#placement`}>exact limits</a>). On <code>normal</code>, the job
-    runs only on the smallest model that fits and waits while that model is busy, even if larger GPUs
-    are free. RTX PRO 6000s are available only on <code>bulk</code>.
+    All four models are available on every GPU queue. <code>vram=48G</code> is just above the A6000
+    limit and goes to an RTX PRO 6000: use <code>vram=47G</code> to stay on an A6000
+    (<a href={`${base}docs/scheduling#placement`}>exact limits</a>).
   </p>
 
-  <h3>A specific model</h3>
+  <ul>
+    <li><strong><code>preemptable</code> and <code>debug</code></strong> start on the smallest model that fits, or <strong>borrow</strong> any larger free one.</li>
+    <li><strong><code>not_preemptable</code></strong> runs only on the smallest model that fits, and waits while that model is busy, even if larger GPUs are free.</li>
+  </ul>
+
+  <h3>Declare VRAM, don't pin</h3>
 
   <p>
-    For benchmarks or hardware-specific experiments, name the model in <code>--gres</code>: the job
-    stays on that model, and the VRAM declaration must still fit it. Names: <code>l4</code>,
-    <code>quadro_rtx_6000</code>, <code>nvidia_rtx_a6000</code>, <code>rtx_pro_6000</code>.
+    You can name a model (<code>--gres=gpu:nvidia_rtx_a6000:1</code>) or a node
+    (<code>--nodelist=akira</code>), but the job then waits for that single node, even while other
+    GPUs are idle. Pin only when you really need that hardware, e.g. for benchmarks. Model names:
+    <code>l4</code>, <code>quadro_rtx_6000</code>, <code>nvidia_rtx_a6000</code>,
+    <code>rtx_pro_6000</code>. A pin cannot be removed from a submitted job: cancel it and submit it
+    again without the pin.
   </p>
-
-  <CodeBlock
-    lang="bash"
-    filename="polimi-cluster"
-    code={`sbatch --partition=normal --gres=gpu:nvidia_rtx_a6000:1 --comment=vram=40G job.sh`}
-  />
 
   <h3>Several GPUs</h3>
 
@@ -278,45 +297,20 @@ const rules = [
     only your GPUs visible to the job.
   </p>
 
-  <!-- ── Interactive ──────────────────────────────────────────────────────── -->
-  <h2 id="interactive">Interactive Jobs</h2>
+  <!-- ── Preemptable ──────────────────────────────────────────────────────── -->
+  <h2 id="preemptable">Preemptable Jobs</h2>
 
   <p>
-    Interactive jobs are allowed on <code>debug</code> and <code>cpu</code> only. <code>salloc</code>
-    reserves the resources; commands you prefix with <code>srun</code> then run on the allocated node.
-  </p>
-
-  <CodeBlock
-    lang="bash"
-    filename="polimi-cluster"
-    code={`salloc --partition=debug --nodes=1 --gres=gpu:1 \\
-       --comment=vram=10G --ntasks=1 --cpus-per-task=4 \\
-       --mem=8G --time=00:30:00
-
-srun python debug_experiment.py    # runs on the allocated node
-exit                               # release the allocation`}
-  />
-
-  <p>
-    For CPU work, use <code>-p cpu</code> without <code>--gres</code> and <code>--comment</code>.
-    The session ends if your SSH connection drops (use <a href={`${base}docs/shell#tmux`}>tmux</a>),
-    and an idle session still holds its resources: <code>exit</code> as soon as you are done.
-  </p>
-
-  <!-- ── Bulk ─────────────────────────────────────────────────────────────── -->
-  <h2 id="bulk">Long Jobs on bulk</h2>
-
-  <p>
-    A <code>bulk</code> job can borrow a larger GPU than it needs while that GPU is free. In exchange,
-    it can be <strong>preempted</strong>:
+    A <code>preemptable</code> job is <strong>protected for its first 3 hours</strong> of run time.
+    After that, it can be stopped to free its GPUs:
   </p>
 
   <div class="not-prose my-5 flex flex-col sm:flex-row sm:items-stretch gap-2 text-sm">
     {[
-      '🐢 Your bulk job needs 10G and runs on a free A6000',
-      '🚀 A normal or debug job needs that A6000',
-      '⏸️ Your job is preempted and requeued',
-      '🔁 It restarts from the first line of the script',
+      '🔁 Your job needs 10G and borrows a free RTX PRO 6000',
+      '⏱️ After 3 h, its protection ends',
+      '🚀 Another job needs that GPU',
+      '⏸️ Your job is requeued and restarts from the first line of the script',
     ].map((step, i) => (
       <>
         {i > 0 && (
@@ -330,10 +324,10 @@ exit                               # release the allocation`}
   </div>
 
   <p>
-    <code>normal</code> and <code>debug</code> jobs can preempt any <code>bulk</code> job, and
-    <code>bulk</code> jobs can take back a larger GPU from each other
-    (<a href={`${base}docs/scheduling#preemption`}>full rules</a>). <code>bulk</code> jobs are always
-    requeueable: <code>--no-requeue</code> is rejected.
+    The other job can be a pending <code>debug</code> or <code>not_preemptable</code> job, or a
+    <code>preemptable</code> job that needs a larger GPU model than yours
+    (<a href={`${base}docs/scheduling#preemption`}>full rules</a>). Jobs on <code>debug</code>,
+    <code>not_preemptable</code>, and <code>cpu_only</code> are never preempted.
   </p>
 
   <div class="callout callout-danger">
@@ -350,32 +344,61 @@ exit                               # release the allocation`}
     </div>
   </div>
 
-  <CodeBlock lang="bash" filename="bulk_two_gpu.sbatch" code={bulkJob} />
+  <CodeBlock lang="bash" filename="preemptable_two_gpu_checkpoint.sbatch" code={checkpointJob} />
 
   <p>
-    Download <a href={`${base}examples/bulk_two_gpu.sbatch`} download>bulk_two_gpu.sbatch</a>. With
-    12G per GPU, it prefers two L4s on caladan and may borrow larger GPUs while they are free.
-    <code>SLURM_RESTART_COUNT</code> counts the restarts, but decide whether to resume from the
-    checkpoint files themselves.
+    With 40G per GPU, it prefers two A6000s on akira and may borrow RTX PRO 6000s while they are
+    free. <code>SLURM_RESTART_COUNT</code> counts the restarts, but decide whether to resume from the
+    checkpoint files themselves. <code>--mail-type=REQUEUE</code> tells you when the job is preempted.
+  </p>
+
+  <!-- ── Interactive ──────────────────────────────────────────────────────── -->
+  <h2 id="interactive">Interactive Jobs</h2>
+
+  <p>
+    Interactive jobs are allowed on <code>debug</code> and <code>cpu_only</code> only, so always pass
+    <code>--partition</code>. <code>salloc</code> reserves the resources; commands you prefix with
+    <code>srun</code> then run on the allocated node.
+  </p>
+
+  <CodeBlock
+    lang="bash"
+    filename="polimi-cluster"
+    code={`salloc --partition=debug --nodes=1 --gres=gpu:1 \\
+       --comment=vram=10G --ntasks=1 --cpus-per-task=4 \\
+       --mem=8G --time=00:30:00          # at most 1 h and 1 GPU
+
+srun python debug_experiment.py         # runs on the allocated node
+exit                                    # release the allocation
+
+# A CPU-only shell on a compute node
+srun --partition=cpu_only --cpus-per-task=4 --mem=8G --time=02:00:00 --pty bash`}
+  />
+
+  <p>
+    The session ends if your SSH connection drops (use <a href={`${base}docs/shell#tmux`}>tmux</a>),
+    and an idle session still holds its resources: <code>exit</code> as soon as you are done.
   </p>
 
   <!-- ── Arrays ───────────────────────────────────────────────────────────── -->
   <h2 id="arrays">Job Arrays</h2>
 
   <p>
-    An array submits the same script many times, for example one task per input file. Use
-    <code>$SLURM_ARRAY_TASK_ID</code> in your program to pick distinct inputs and output paths.
+    An array submits the same script many times, for example one task per configuration of a
+    hyper-parameter sweep. Use <code>$SLURM_ARRAY_TASK_ID</code> in your program to pick distinct
+    inputs and output paths.
   </p>
 
   <CodeBlock
     lang="bash"
     filename="polimi-cluster"
-    code={`sbatch --array=0-9%2 normal_one_gpu.sbatch    # 10 tasks, at most 2 running at once`}
+    code={`sbatch --array=0-49%8 preemptable_one_gpu.sbatch    # 50 tasks, at most 8 running at once`}
   />
 
   <p>
-    Each task counts against your job and GPU limits, and <code>%2</code> cannot raise them: on
-    <code>normal</code>, MSc and external users still run one task at a time.
+    <code>preemptable</code> has no per-user cap, so use <code>%N</code> to leave GPUs for others.
+    On the other queues, each task counts against your job and GPU limits, and <code>%N</code>
+    cannot raise them.
   </p>
 
   <!-- ── Rules ────────────────────────────────────────────────────────────── -->
@@ -383,7 +406,7 @@ exit                               # release the allocation`}
 
   <p>
     Every submission is checked, and requests that break these rules are rejected with an
-    explanation. QoS is assigned automatically: do not set it.
+    explanation. QoS is assigned automatically from the queue: do not set it.
   </p>
 
   <table class="[&_code]:whitespace-nowrap">
@@ -398,9 +421,9 @@ exit                               # release the allocation`}
   </table>
 
   <p>
-    <strong>To change a submitted job</strong> (resources, VRAM, GPU model, queue, account, or requeue
-    setting), cancel it and submit it again. <code>scontrol update</code> still works for the job name,
-    mail settings, holds and releases, and authorized time-limit changes.
+    <strong>To change a submitted job</strong> (resources, VRAM, GPU model, node, queue, account, or
+    requeue setting), cancel it and submit it again. <code>scontrol update</code> still works for the
+    job name, mail settings, holds and releases, and authorized time-limit changes.
   </p>
 
   <!-- ── Monitoring ───────────────────────────────────────────────────────── -->
@@ -412,19 +435,15 @@ exit                               # release the allocation`}
     </thead>
     <tbody>
       <tr><td><code>squeue --me</code></td><td>Your queued and running jobs, with the reason a job is pending</td></tr>
+      <tr><td class="whitespace-nowrap"><code>squeue --me -o "%.10i %.16P %.20b %.10n %.30R"</code></td><td>The same, with queue, GPUs, pinned node, and full pending reason</td></tr>
       <tr><td><code>scancel JOBID</code></td><td>Cancel a job</td></tr>
       <tr><td><code>scontrol show job JOBID</code></td><td>Full details of a job</td></tr>
       <tr><td><code>sacct -j JOBID</code></td><td>Review a finished job</td></tr>
       <tr><td><code>sprio -l -u $USER</code></td><td>Priority factors of your pending jobs (not a start time)</td></tr>
-      <tr><td><code>sinfo</code></td><td>Nodes and queues, and their state</td></tr>
+      <tr><td><code>sshare -l -u $USER</code></td><td>Your usage and fair-share</td></tr>
+      <tr><td><code>sinfo -s</code></td><td>Queues and nodes, and their state</td></tr>
     </tbody>
   </table>
-
-  <p>
-    <code>bulk</code> jobs may appear as <code>bulk_base</code>, <code>bulk_msc</code>, or
-    <code>bulk_external</code>: internal partitions that share the same GPUs and limits. Submit to
-    <code>bulk</code>, and do not filter <code>squeue</code> with <code>-p bulk</code>, which hides them.
-  </p>
 
   <h3>Usage dashboards</h3>
 
@@ -454,7 +473,7 @@ exit                               # release the allocation`}
     </thead>
     <tbody>
       <tr><td><code>BEGIN</code> / <code>END</code> / <code>FAIL</code></td><td>the job starts / finishes / fails</td></tr>
-      <tr><td><code>REQUEUE</code></td><td>the job is requeued, e.g., after preemption on <code>bulk</code>. <code>BEGIN</code> and <code>END</code> do not cover this</td></tr>
+      <tr><td><code>REQUEUE</code></td><td>the job is requeued, e.g., after preemption on <code>preemptable</code>. <code>BEGIN</code> and <code>END</code> do not cover this</td></tr>
       <tr><td><code>TIME_LIMIT_80</code></td><td>the job reaches 80% of its time limit (also <code>_50</code>, <code>_90</code>)</td></tr>
       <tr><td><code>ALL</code></td><td>all of the above events</td></tr>
     </tbody>
@@ -468,13 +487,16 @@ exit                               # release the allocation`}
       <tr><th>Problem</th><th>First checks</th></tr>
     </thead>
     <tbody>
-      <tr><td>Submission rejected</td><td>Read the message, then check <a href="#rules">Submission Rules</a>.</td></tr>
+      <tr><td>Submission rejected</td><td>Read the message, then check <a href="#rules">Submission Rules</a> and the <a href="#queues">queue limits</a>.</td></tr>
+      <tr><td><code>The not_preemptable queue is temporarily closed</code></td><td>Resubmit on <code>preemptable</code>, or without <code>--partition</code>.</td></tr>
       <tr><td>Maintenance message</td><td>New submissions are closed for now. Retry when the service reopens.</td></tr>
-      <tr><td>Job is pending</td><td>Read the reason in <code>squeue --me</code>: <code>Resources</code> (no fitting GPU free), <code>Priority</code> (others first), <code>Dependency</code>, <code>JobArrayTaskLimit</code>, or a QoS limit. Free GPU memory alone does not mean your job can start.</td></tr>
-      <tr><td><code>normal</code> job waits while larger GPUs are free</td><td>Expected (<a href="#gpu">GPU Jobs</a>). Check that your VRAM declaration is not larger than needed.</td></tr>
+      <tr><td>Job is pending</td><td>Read the reason in <code>squeue --me</code>: <code>Resources</code> (no fitting GPU free), <code>Priority</code> (others first), <code>Dependency</code>, <code>JobArrayTaskLimit</code>, or a QoS limit such as <code>QOSMaxJobsPerUserLimit</code>. Free GPU memory alone does not mean your job can start.</td></tr>
+      <tr><td><code>ReqNodeNotAvail, May be reserved for other job</code></td><td>Your job is pinned to a full node (<code>--nodelist</code> or a GPU model). If any GPU with enough VRAM is fine, cancel and resubmit without the pin (<a href="#gpu">GPU Jobs</a>).</td></tr>
+      <tr><td><code>not_preemptable</code> job waits while larger GPUs are free</td><td>Expected (<a href="#gpu">GPU Jobs</a>). Check that your VRAM declaration is not larger than needed.</td></tr>
+      <tr><td><code>debug</code> / <code>not_preemptable</code> job waits while preemptable jobs hold the GPUs</td><td>Those jobs are in their first 3 hours. Your job can take their GPUs at most 3 hours after they started.</td></tr>
+      <tr><td>Job started over from the beginning</td><td>It was preempted (<a href="#preemptable">Preemptable Jobs</a>). Resume from checkpoints and add <code>--mail-type=REQUEUE</code>.</td></tr>
       <tr><td>Job failed</td><td>Read the <code>*.out</code> / <code>*.err</code> files and run <code>sacct -j JOBID</code>.</td></tr>
       <tr><td>Out of memory</td><td>Request more <code>--mem</code>, or reduce the program's memory use.</td></tr>
-      <tr><td><code>bulk</code> job started over</td><td>It was preempted (<a href="#bulk">Long Jobs on bulk</a>).</td></tr>
       <tr><td>No GPU visible</td><td>Check <code>--gres=gpu:N</code> and run <code>nvidia-smi</code> inside the job.</td></tr>
       <tr><td>Works on the login node, not in a job</td><td>Load the same modules and Conda environment in the script.</td></tr>
     </tbody>

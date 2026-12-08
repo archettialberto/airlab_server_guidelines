@@ -127,6 +127,33 @@ passwd    # on the cluster: current password, then the new one twice`}
     <li>Keep important data in your home or dataset directories, not in node-local temporary folders.</li>
   </ul>
 
+  <h3 id="scratchpad">Scratchpad</h3>
+
+  <p>
+    Each user has a personal scratch directory at <code>/scratchpad/USERNAME</code>, reachable as
+    <code>~/scratchpad</code> or <code>$SCRATCHPAD</code> from the login node and every compute node.
+    Files written by a job on one node are visible from the others.
+  </p>
+
+  <p>
+    The scratchpad runs on <strong>SSDs</strong> and is considerably faster than your home, which
+    uses spinning disks. Use it for I/O-heavy workloads and temporary data, such as staging datasets
+    or writing intermediate results.
+  </p>
+
+  <div class="callout callout-warning">
+    <svg class="w-5 h-5 flex-shrink-0 mt-0.5 text-yellow-500" fill="none" stroke="currentColor"
+         stroke-width="2" viewBox="0 0 24 24">
+      <path d="M12 9v2m0 4h.01M21 12a9 9 0 1 1-18 0 9 9 0 0 1 18 0z"/>
+    </svg>
+    <div class="text-sm leading-relaxed">
+      <strong>Capacity is more limited than regular storage.</strong> There are no per-user quotas,
+      so clear files you no longer need. A daily cleanup removes files that have not been accessed,
+      modified, or had their metadata changed for <strong>14 days</strong>. Keep anything you need
+      long term in your home.
+    </div>
+  </div>
+
   <!-- ── House Rules ───────────────────────────────────────────────────────── -->
   <h2 id="rules">House Rules</h2>
 

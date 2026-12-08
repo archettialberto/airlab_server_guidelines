@@ -136,6 +136,11 @@ const rules = [
     <li><a href={`${base}examples/cpu_only.sbatch`} download>cpu_only.sbatch</a>: CPU-only work (no <code>--gres</code>, no VRAM declaration).</li>
   </ul>
 
+  <p>
+    For I/O-heavy jobs, stage datasets and write intermediate results to <code>$SCRATCHPAD</code>,
+    the fast SSD storage shared by all nodes (see <a href={`${base}docs/welcome#scratchpad`}>Scratchpad</a>).
+  </p>
+
   <!-- ── Queues ────────────────────────────────────────────────────────────── -->
   <h2 id="queues">Choosing a Queue</h2>
 

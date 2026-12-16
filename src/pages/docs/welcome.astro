@@ -117,7 +117,7 @@ passwd    # on the cluster: current password, then the new one twice`}
     filename="your home directory"
     code={`~  =  /megaverse/storage/USERNAME      ← code, environments, results
 └── dataset/
-    ├── shared/                        ← datasets shared across the lab
+    ├── shared/                        ← common datasets, read-only
     └── private/                       ← your own datasets`}
   />
 
@@ -126,6 +126,20 @@ passwd    # on the cluster: current password, then the new one twice`}
     <li>Avoid millions of tiny files: prefer archives or dataset formats (<code>tar</code>, HDF5, LMDB, WebDataset shards).</li>
     <li>Keep important data in your home or dataset directories, not in node-local temporary folders.</li>
   </ul>
+
+  <h3 id="datasets">Datasets</h3>
+
+  <p>
+    <code>~/dataset/shared</code> (<code>/megaverse/datasets/shared</code>) is a curated collection of
+    general-purpose datasets used across the lab. Only admins can write to it, so the files there are
+    never modified by accident: read from it directly instead of making your own copy.
+  </p>
+
+  <p>
+    Download any dataset specific to your project into <code>~/dataset/private</code>. If you think a
+    dataset is useful to several people, ask the admins to add it to the shared folder
+    (see <a href="#help">Getting Help</a>).
+  </p>
 
   <h3 id="scratchpad">Scratchpad</h3>
 

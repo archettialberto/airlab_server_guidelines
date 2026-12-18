@@ -207,8 +207,9 @@ const rules = [
 
   <p>
     Queues are considered in the order <code>debug</code> ▸ <code>not_preemptable</code> ▸
-    <code>cpu_only</code> ▸ <code>preemptable</code>. Within a queue, jobs are ranked by fair-share
-    and waiting time. Fair-share is per user: everyone has the same share. Allocated CPUs and GPUs
+    <code>cpu_only</code> ▸ <code>preemptable</code>. Within a queue, jobs are ranked by fair-share;
+    on <code>preemptable</code>, a higher VRAM tier always comes first. Waiting time does not count:
+    between equal jobs, the one submitted first goes first. Fair-share is per user: everyone has the same share. Allocated CPUs and GPUs
     count as usage even when idle, and you pay for the GPU you actually get, also when borrowing a
     larger one. Recorded usage halves every 7 days.
   </p>
@@ -315,7 +316,8 @@ const rules = [
       '🔁 Your job needs 10G and borrows a free RTX PRO 6000',
       '⏱️ After 3 h, its protection ends',
       '🚀 Another job needs that GPU',
-      '⏸️ Your job is requeued and restarts from the first line of the script',
+      '⚠️ Your job gets SIGTERM and has about 7 min to save',
+      '⏸️ It is requeued and restarts from the first line of the script',
     ].map((step, i) => (
       <>
         {i > 0 && (
@@ -329,10 +331,18 @@ const rules = [
   </div>
 
   <p>
-    The other job can be a pending <code>debug</code> or <code>not_preemptable</code> job, or a
-    <code>preemptable</code> job that needs a larger GPU model than yours
-    (<a href={`${base}docs/scheduling#preemption`}>full rules</a>). Jobs on <code>debug</code>,
-    <code>not_preemptable</code>, and <code>cpu_only</code> are never preempted.
+    The other job can be (<a href={`${base}docs/scheduling#preemption`}>full rules</a>):
+  </p>
+
+  <ul>
+    <li>a pending <code>debug</code> or <code>not_preemptable</code> job;</li>
+    <li>a pending <code>preemptable</code> job of a <strong>higher VRAM tier</strong> that needs your GPU;</li>
+    <li>a pending <code>preemptable</code> job of the <strong>same VRAM tier</strong> whose owner has a better fair-share.</li>
+  </ul>
+
+  <p>
+    Jobs on <code>debug</code>, <code>not_preemptable</code>, and <code>cpu_only</code> are never
+    preempted.
   </p>
 
   <div class="callout callout-danger">
@@ -343,7 +353,7 @@ const rules = [
     </svg>
     <div class="text-sm leading-relaxed">
       <strong>A requeued job does not resume your program.</strong> Slurm runs the script again from
-      the beginning, possibly with little warning. Save checkpoints regularly and atomically, resume
+      the beginning. Save checkpoints regularly and atomically, resume
       from the latest complete one on every start, and handle existing output files without
       duplicating or overwriting good results.
     </div>
@@ -356,6 +366,31 @@ const rules = [
     free. <code>SLURM_RESTART_COUNT</code> counts the restarts, but decide whether to resume from the
     checkpoint files themselves. <code>--mail-type=REQUEUE</code> tells you when the job is preempted.
   </p>
+
+  <h3 id="sigterm">Saving on SIGTERM</h3>
+
+  <p>
+    Before the kill, every process of the job gets <code>SIGTERM</code> and has about 7 minutes to
+    save (<a href={`${base}docs/scheduling#warning`}>timeline</a>). Two things are needed:
+  </p>
+
+  <ul>
+    <li><strong>The script must outlive the signal.</strong> By default bash exits on <code>SIGTERM</code>, and Slurm then kills everything left, cutting your checkpoint short. The last lines of the template above keep it waiting for your program.</li>
+    <li><strong>Your program must save on the signal:</strong></li>
+  </ul>
+
+  <CodeBlock
+    lang="python"
+    filename="train.py"
+    code={`import signal, sys
+
+def on_sigterm(signum, frame):
+    signal.signal(signal.SIGTERM, signal.SIG_IGN)   # SIGTERM can arrive again: do not restart the save
+    save_checkpoint()                               # write to a temporary file, then rename it
+    sys.exit(0)
+
+signal.signal(signal.SIGTERM, on_sigterm)`}
+  />
 
   <!-- ── Interactive ──────────────────────────────────────────────────────── -->
   <h2 id="interactive">Interactive Jobs</h2>

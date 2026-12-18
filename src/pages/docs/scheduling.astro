@@ -34,8 +34,8 @@ const toc = [
   <p>
     A job can start only when resources are free and its limits allow it. Among eligible jobs, Slurm
     first looks at the <strong>queue tier</strong>, then at the <strong>job score</strong> within
-    the same tier. The two are separate: a high-scoring <code>preemptable</code> job does not outrank
-    a lower-scoring <code>not_preemptable</code> job.
+    the same tier. The two are separate: a <code>preemptable</code> job never outranks a
+    <code>cpu_only</code> job, even with a higher score.
   </p>
 
   <table>
@@ -101,7 +101,8 @@ const toc = [
 
   <p>
     Only <code>preemptable</code> jobs are preempted, and only <strong>after their first 3 hours</strong>
-    of run time. A preempted job is requeued and its script runs again from the beginning.
+    of run time. A preempted job is requeued with the same job ID, and its script runs again from the
+    beginning.
   </p>
 
   <table>
@@ -111,17 +112,35 @@ const toc = [
     <tbody>
       <tr><td><code>debug</code></td><td>✓ Yes, if it needs its GPUs</td></tr>
       <tr><td><code>not_preemptable</code></td><td>✓ Yes, if it needs its GPUs</td></tr>
-      <tr><td><code>preemptable</code></td><td>✓ Only if it belongs to a higher VRAM tier and needs that GPU, e.g. a <code>vram=80G</code> job reclaiming an RTX PRO 6000 borrowed by a <code>vram=10G</code> job</td></tr>
+      <tr><td><code>preemptable</code></td><td>✓ If it belongs to a higher VRAM tier and needs that GPU, e.g. a <code>vram=80G</code> job reclaiming an RTX PRO 6000 borrowed by a <code>vram=10G</code> job. Within the same VRAM tier, only if its <a href="#score">score</a> is strictly higher (better fair-share)</td></tr>
       <tr><td><code>cpu_only</code></td><td>✗ Never</td></tr>
     </tbody>
   </table>
 
   <ul>
     <li>Running <code>debug</code>, <code>not_preemptable</code>, and <code>cpu_only</code> jobs are never preempted.</li>
-    <li>Between <code>preemptable</code> jobs, only the VRAM tier counts: jobs of the same or a lower tier never preempt each other. A request for a specific model (<code>--gres=gpu:MODEL:N</code>) counts as that model's tier.</li>
+    <li>A <code>preemptable</code> job never preempts one of a higher VRAM tier, or one with an equal score, such as another job of the same user. A request for a specific model (<code>--gres=gpu:MODEL:N</code>) counts as that model's tier.</li>
     <li>Because of the 3-hour protection, a <code>debug</code> or <code>not_preemptable</code> job may wait up to 3 hours for GPUs held by <code>preemptable</code> jobs.</li>
     <li><code>preemptable</code> jobs are always requeueable: <code>--no-requeue</code> is rejected. Add <code>--mail-type=REQUEUE</code> to be notified.</li>
   </ul>
+
+  <h3 id="warning">Warning before the kill</h3>
+
+  <p>
+    A preempted job has about <strong>7 minutes</strong> to
+    <a href={`${base}docs/slurm#sigterm`}>save a checkpoint</a>:
+  </p>
+
+  <table>
+    <thead>
+      <tr><th>Time</th><th>What happens</th></tr>
+    </thead>
+    <tbody>
+      <tr><td>0 min</td><td>All processes of the job get <code>SIGTERM</code>. With <code>--signal=USR1@…</code>, your signal is also sent now</td></tr>
+      <tr><td>5 min</td><td><code>SIGTERM</code> again</td></tr>
+      <tr><td>7 min</td><td><code>SIGKILL</code>, then the job is requeued</td></tr>
+    </tbody>
+  </table>
 
   <!-- ── Score ────────────────────────────────────────────────────────────── -->
   <h2 id="score">Priority Score</h2>
@@ -129,31 +148,36 @@ const toc = [
   <CodeBlock
     lang="text"
     filename="job score"
-    code={`score ≈ 100 000 × QoS / 3000                     QoS priority (table below)
-      +  10 000 × FairShare                       0…1, from your recent usage
-      +   5 000 × min(waiting time / 7 days, 1)   age of the pending job`}
+    code={`score ≈ 100 000 × QoS / 3000      QoS priority (table below)
+      +  10 000 × FairShare        0…1, from your recent usage`}
   />
 
   <p>
-    The QoS is assigned automatically from the queue (do not set <code>--qos</code>), and it is the
-    same for every user:
+    Waiting time does not count: between equal scores, the job submitted first goes first. The QoS is
+    assigned automatically from the queue and VRAM tier (do not set <code>--qos</code>), and its
+    priority is the same for every user:
   </p>
 
   <table>
     <thead>
-      <tr><th>Queue</th><th>QoS</th><th>QoS priority</th><th>Score contribution</th></tr>
+      <tr><th>QoS</th><th>QoS priority</th><th>Score, from lowest to highest fair-share</th></tr>
     </thead>
     <tbody>
-      <tr><td><code>debug</code></td><td><code>debug</code></td><td>3000</td><td>100 000</td></tr>
-      <tr><td><code>not_preemptable</code></td><td><code>not_preemptable</code></td><td>2000</td><td>≈ 66 667</td></tr>
-      <tr><td><code>cpu_only</code></td><td><code>cpu_only</code></td><td>1500</td><td>50 000</td></tr>
-      <tr><td><code>preemptable</code></td><td><code>preemptable_22g</code> / <code>_24g</code> / <code>_47g</code> / <code>_95g</code>, from the VRAM tier</td><td>1000</td><td>≈ 33 333</td></tr>
+      <tr><td><code>debug</code></td><td>3000</td><td>100 000 – 110 000</td></tr>
+      <tr><td><code>not_preemptable</code></td><td>2520</td><td>84 000 – 94 000</td></tr>
+      <tr><td><code>preemptable_95g</code></td><td>2040</td><td>68 000 – 78 000</td></tr>
+      <tr><td><code>preemptable_47g</code></td><td>1560</td><td>52 000 – 62 000</td></tr>
+      <tr><td><code>cpu_only</code></td><td>1500</td><td>50 000 – 60 000</td></tr>
+      <tr><td><code>preemptable_24g</code></td><td>1080</td><td>36 000 – 46 000</td></tr>
+      <tr><td><code>preemptable_22g</code></td><td>600</td><td>20 000 – 30 000</td></tr>
     </tbody>
   </table>
 
   <p>
-    Within a queue every job gets the same QoS contribution, so fair-share (up to 10 000) and waiting
-    time (up to 5 000 after 7 days) decide the order. Scores are integers, so values are approximate.
+    VRAM tiers are 16 000 points apart and fair-share adds at most 10 000, so a higher VRAM tier
+    always comes first and fair-share decides only within the same one. The score of
+    <code>cpu_only</code> falls between the VRAM tiers, but this has no effect: it is a separate queue
+    that never preempts and is never preempted.
   </p>
 
   <!-- ── Billing ──────────────────────────────────────────────────────────── -->
@@ -212,37 +236,31 @@ FairShare = rank / N      N users ranked by LevelFS (least usage = N, so FairSha
   <ul>
     <li>Because FairShare depends on a <strong>rank</strong>, there is no fixed "points lost per GPU-hour": extra usage lowers your priority only if it moves you down the ranking.</li>
     <li>A share is a target, not a reserved resource or a GPU-hour allowance. Your FairShare recovers as your usage decays.</li>
-    <li>It orders jobs only <strong>within the same queue tier</strong>: it never lets a <code>preemptable</code> job pass a <code>not_preemptable</code> one.</li>
+    <li>It orders jobs only <strong>within the same queue</strong>, and within the same VRAM tier on <code>preemptable</code>: it never lets a <code>preemptable</code> job pass a <code>not_preemptable</code> one.</li>
   </ul>
 
   <!-- ── Example ──────────────────────────────────────────────────────────── -->
   <h2 id="example">Worked Example</h2>
 
   <p>
-    Alice runs one Quadro RTX 6000 with 16 CPUs for 24 hours:
+    All A6000s are busy. Alice's <code>vram=47G</code> <code>preemptable</code> job has been running
+    on one of them for 4 hours, so its 3-hour protection is over. Her fair-share was 0.90 when it
+    started, so its score is 52 000 + 9 000 = <strong>61 000</strong>, and stays so while it runs.
+    What can each new job do?
   </p>
 
   <table>
     <thead>
-      <tr><th></th><th><code>not_preemptable</code></th><th><code>preemptable</code></th></tr>
+      <tr><th>New job</th><th>Score</th><th>Result</th></tr>
     </thead>
     <tbody>
-      <tr><td>Tier</td><td>200</td><td>50</td></tr>
-      <tr><td>QoS score contribution</td><td>≈ 66 667</td><td>≈ 33 333</td></tr>
-      <tr><td>Preemptable</td><td>no</td><td>after 3 h</td></tr>
-      <tr><td>Billing per hour</td><td>16 × 0.32 + 20 + 5 ≈ 30.1</td><td>16 × 0.32 + 16 + 4 ≈ 25.1</td></tr>
-      <tr><td>Usage after 24 h (before decay)</td><td><strong>≈ 723</strong></td><td><strong>≈ 603</strong></td></tr>
+      <tr><td>Bob, <code>vram=47G</code>, fair-share 0.10</td><td>52 000 + 1 000 = 53 000</td><td>Lower than Alice's: waits</td></tr>
+      <tr><td>Carol, <code>vram=47G</code>, fair-share 0.95</td><td>52 000 + 9 500 = 61 500</td><td>Higher than Alice's: Alice's job gets <code>SIGTERM</code> and is requeued within about 7 minutes, then Carol's starts</td></tr>
+      <tr><td>Dave, <code>vram=95G</code>, fair-share 0.05</td><td>68 000 + 500 = 68 500</td><td>Higher VRAM tier, but an A6000 is too small for it. It could preempt Alice's job only if that had borrowed an RTX PRO 6000</td></tr>
+      <tr><td>Erin, <code>debug</code></td><td>at least 100 000</td><td>Higher queue tier: can preempt Alice's job, and is never preempted</td></tr>
+      <tr><td>Alice's job, once requeued</td><td>about 61 000</td><td>Lower than Carol's: cannot take the GPU back</td></tr>
     </tbody>
   </table>
-
-  <p>
-    Say she used <code>preemptable</code>. The next day, she and Bob, who has not used the cluster
-    this month, both submit a one-GPU <code>preemptable</code> job. Both get the same QoS
-    contribution, but Bob's FairShare is higher, so <strong>his job starts first</strong>. If Carol
-    then submits a <code>not_preemptable</code> job, it goes before both (tier 200 &gt; 50), whatever
-    their fair-share. If no GPU of its model is free, it can preempt a <code>preemptable</code> job on
-    that model that has been running for more than 3 hours.
-  </p>
 
   <!-- ── Limits ───────────────────────────────────────────────────────────── -->
   <h2 id="limits">Limits</h2>
@@ -285,8 +303,11 @@ sacctmgr -P show assoc where user="$USER" format=Account,User,Fairshare,DefaultQ
 # Your current decayed usage and fair-share
 sshare -l -u "$USER"
 
-# Score components of your pending jobs
+# Score components of your pending jobs (AGE is always 0: waiting time does not count)
 sprio -l -u "$USER"
+
+# Scores of running jobs, fixed when each job started
+squeue -t R -o "%.10i %.16q %.8Q"
 
 # Your jobs of the last 7 days, with billing=... in AllocTRES
 sacct -X -u "$USER" -S now-7days -P --format=JobID,Partition,QOS,Elapsed,State,AllocTRES

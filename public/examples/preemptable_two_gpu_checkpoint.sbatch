@@ -19,6 +19,10 @@ CKPT_DIR=$HOME/checkpoints/$SLURM_JOB_NAME
 mkdir -p "$CKPT_DIR"
 echo "Start #${SLURM_RESTART_COUNT:-0} on $(hostname)"   # > 0 after a requeue
 
-# train.py must save checkpoints to CKPT_DIR regularly and, on every start,
-# resume from the latest complete one if it exists.
-srun python train.py --ckpt-dir "$CKPT_DIR"
+# train.py must save checkpoints to CKPT_DIR regularly and on SIGTERM (sent ~7 min
+# before a preemption kill) and, on every start, resume from the latest complete one.
+trap 'echo "SIGTERM received at $(date), waiting for the program to save"' TERM
+srun python train.py --ckpt-dir "$CKPT_DIR" &
+pid=$!
+while kill -0 "$pid" 2>/dev/null; do wait "$pid" || true; done   # keep waiting after SIGTERM
+wait "$pid"                                                      # exit with the program's status
